@@ -188,6 +188,28 @@ async function serveFile(env, ticket) {
 }
 const link = async (env, origin, token, uid, fmt) => `${origin}/dl/${await seal(env, { t: token, u: uid, f: fmt, e: Date.now() + 24 * 3600e3 })}`;
 
+// ---------- GitHub release upload (for clients that can reach github.com but not this Worker) ----------
+async function gh(env, url, init = {}) {
+  return fetch(url, { ...init, headers: { Authorization: 'Bearer ' + env.GITHUB_TOKEN, Accept: 'application/vnd.github+json', 'User-Agent': 'sketchfab-bridge', ...init.headers } });
+}
+async function toGithub(env, model, src, name) {
+  if (!env.GITHUB_TOKEN || !env.GITHUB_REPO) throw new HttpError(500, 'Set GITHUB_TOKEN and GITHUB_REPO in the Worker settings first.');
+  // The repo is public, so only upload licenses that allow resharing.
+  if (!/^CC/i.test(model.license)) throw new HttpError(403, `License "${model.license}" may not allow public resharing; not uploaded.`);
+  const rel = await gh(env, `https://api.github.com/repos/${env.GITHUB_REPO}/releases/tags/models`);
+  if (!rel.ok) throw new HttpError(502, `GitHub release "models" not reachable (${rel.status}).`);
+  const { id } = await rel.json();
+  const publicUrl = `https://github.com/${env.GITHUB_REPO}/releases/download/models/${name}`;
+  const file = await fetch(src.url);
+  if (!file.ok) throw new HttpError(502, 'Sketchfab file server answered ' + file.status);
+  const length = +file.headers.get('content-length') || src.size;
+  const up = await gh(env, `https://uploads.github.com/repos/${env.GITHUB_REPO}/releases/${id}/assets?name=${encodeURIComponent(name)}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file.body.pipeThrough(new FixedLengthStream(length)),
+  });
+  if (up.status !== 201 && up.status !== 422) throw new HttpError(502, 'GitHub upload failed: ' + up.status); // 422: already uploaded
+  return publicUrl;
+}
+
 // ---------- MCP ----------
 const str = { type: 'string' }, bool = { type: 'boolean' }, uids = (max) => ({ type: 'array', items: str, minItems: 1, maxItems: max, description: `Model uids from search_models (max ${max} per call; call again for more).` });
 const TOOLS = [
@@ -195,7 +217,7 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { query: str, sort: { type: 'string', enum: Object.keys(SORTS), description: 'relevance (default), likes, views, newest' }, category: { type: 'string', enum: CATEGORIES }, animated: bool, staffpicked: bool, max_faces: { type: 'integer', description: 'Keep models light, e.g. 30000' }, count: { type: 'integer', description: '1-24, default 12' }, cursor: str, thumbnails: { type: 'boolean', description: 'Attach thumbnail images (first 12 results)' } } } },
   { name: 'preview_thumbnails', description: 'Get thumbnail images for many models at once, to compare and choose.', inputSchema: { type: 'object', properties: { uids: uids(16) }, required: ['uids'] } },
   { name: 'download_models', description: 'Get download links (valid 24 h) for one or many models. Then fetch each url with curl/fetch and save it under the given filename. Keep the credit line: most licenses require attribution.',
-    inputSchema: { type: 'object', properties: { uids: uids(12), format: { type: 'string', enum: FORMATS, description: 'glb (default, textured, best), gltf (zip), usdz, obj, stl (geometry only)' } }, required: ['uids'] } },
+    inputSchema: { type: 'object', properties: { uids: uids(12), format: { type: 'string', enum: FORMATS, description: 'glb (default, textured, best), gltf (zip), usdz, obj, stl (geometry only)' }, to_github: { type: 'boolean', description: 'Also upload to the public GitHub repo and return github_url. Use when the Worker domain is blocked. Not for obj/stl.' } }, required: ['uids'] } },
 ];
 async function thumbBlocks(models) {
   // Keep concurrent outgoing requests below Cloudflare Workers' connection cap.
@@ -233,7 +255,8 @@ async function callTool(env, origin, token, name, a) {
       try {
         const { model, files } = await downloadInfo(token, uid), src = files[fmt === 'obj' || fmt === 'stl' ? 'glb' : fmt];
         if (!src) return { uid, error: `no ${fmt}; available: ${Object.keys(files).join(', ')}` };
-        return { uid, name: model.name, filename: fileName(model, fmt), format: fmt, size_mb: +(src.size / 1048576).toFixed(2), url: await link(env, origin, token, uid, fmt), credit: model.credit };
+        const github_url = a.to_github && fmt !== 'obj' && fmt !== 'stl' ? await toGithub(env, model, src, fileName(model, fmt)) : undefined;
+        return { github_url, uid, name: model.name, filename: fileName(model, fmt), format: fmt, size_mb: +(src.size / 1048576).toFixed(2), url: await link(env, origin, token, uid, fmt), credit: model.credit };
       } catch (e) { return { uid, error: e.message }; }
     });
     return [text({ how_to: 'curl -L -o <filename> "<url>"', results })];
